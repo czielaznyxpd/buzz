@@ -1035,16 +1035,19 @@ async fn handle_approval_grant(
     let self_bytes = auth.pubkey().to_bytes().to_vec();
     let self_hex = hex::encode(&self_bytes);
 
-    // 1. Extract approval reference from `e` tag (references the approval-requested event)
-    //    or `d` tag (contains the token hash hex)
-    let token_hash_hex = extract_d_tag(event)
-        .or_else(|| extract_e_tag(event))
-        .ok_or_else(|| {
-            IngestError::Rejected("invalid: missing approval reference (d or e tag)".into())
-        })?;
+    // 1. Extract the public SHA-256 token hash. The raw capability token is
+    //    never published into either the originating thread or the audit log.
+    let token_hash_hex = extract_d_tag(event).ok_or_else(|| {
+        IngestError::Rejected("invalid: missing approval token hash (d tag)".into())
+    })?;
 
     let token_hash = hex::decode(&token_hash_hex)
         .map_err(|_| IngestError::Rejected("invalid: bad approval token hash hex".into()))?;
+    if token_hash.len() != 32 {
+        return Err(IngestError::Rejected(
+            "invalid: approval token hash must contain 32 bytes".into(),
+        ));
+    }
 
     // 2. Look up the approval record
     let approval = state
@@ -1063,6 +1066,20 @@ async fn handle_approval_grant(
     if Utc::now() > approval.expires_at {
         return Err(IngestError::Rejected(
             "invalid: approval token has expired".into(),
+        ));
+    }
+
+    // Bind the decision to the exact definition that created the request.
+    // A workflow edit while the card is waiting must invalidate the grant,
+    // otherwise the approver could authorize one action set and execute another.
+    let current_workflow = state
+        .db
+        .get_workflow(tenant.community(), approval.workflow_id)
+        .await
+        .map_err(|_| IngestError::Rejected("invalid: approval workflow not found".into()))?;
+    if current_workflow.definition_hash != approval.definition_hash {
+        return Err(IngestError::Rejected(
+            "invalid: workflow changed after approval was requested".into(),
         ));
     }
 
@@ -1111,6 +1128,32 @@ async fn handle_approval_grant(
         .await
         .map_err(|e| IngestError::Internal(format!("error: commit transaction: {e}")))?;
 
+    // Audit-before-release: do not resume the approved workflow unless both
+    // the originating thread and #approvals received the signed outcome.
+    if let Err(e) = crate::workflow_sink::publish_approval_decision(
+        state,
+        tenant,
+        &approval,
+        true,
+        &self_hex,
+        note,
+    )
+    .await
+    {
+        tracing::error!(run_id = %approval.run_id, "approval granted but audit publication failed; workflow remains suspended: {e}");
+        return Ok(IngestResult {
+            event_id: event.id.to_hex(),
+            accepted: true,
+            message: format!(
+                "response:{}",
+                serde_json::json!({
+                    "status": "granted_audit_failed",
+                    "run_id": approval.run_id.to_string(),
+                })
+            ),
+        });
+    }
+
     // 6. Resume workflow execution (post-commit, async)
     let community_id = tenant.community();
     let run_id = approval.run_id;
@@ -1148,14 +1191,17 @@ async fn handle_approval_deny(
     let self_hex = hex::encode(&self_bytes);
 
     // 1. Extract approval reference
-    let token_hash_hex = extract_d_tag(event)
-        .or_else(|| extract_e_tag(event))
-        .ok_or_else(|| {
-            IngestError::Rejected("invalid: missing approval reference (d or e tag)".into())
-        })?;
+    let token_hash_hex = extract_d_tag(event).ok_or_else(|| {
+        IngestError::Rejected("invalid: missing approval token hash (d tag)".into())
+    })?;
 
     let token_hash = hex::decode(&token_hash_hex)
         .map_err(|_| IngestError::Rejected("invalid: bad approval token hash hex".into()))?;
+    if token_hash.len() != 32 {
+        return Err(IngestError::Rejected(
+            "invalid: approval token hash must contain 32 bytes".into(),
+        ));
+    }
 
     // 2. Look up the approval record
     let approval = state
@@ -1221,6 +1267,19 @@ async fn handle_approval_deny(
     tx.commit()
         .await
         .map_err(|e| IngestError::Internal(format!("error: commit transaction: {e}")))?;
+
+    if let Err(e) = crate::workflow_sink::publish_approval_decision(
+        state,
+        tenant,
+        &approval,
+        false,
+        &self_hex,
+        note,
+    )
+    .await
+    {
+        tracing::error!(run_id = %approval.run_id, "approval denial audit publication failed: {e}");
+    }
 
     // 6. Cancel the workflow run (post-commit, async)
     let community_id = tenant.community();

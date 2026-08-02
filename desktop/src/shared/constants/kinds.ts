@@ -31,6 +31,8 @@ export const KIND_JOB_ERROR = 43006;
 export const KIND_FORUM_POST = 45001;
 export const KIND_FORUM_COMMENT = 45003;
 export const KIND_APPROVAL_REQUEST = 46010;
+export const KIND_APPROVAL_GRANTED = 46011;
+export const KIND_APPROVAL_DENIED = 46012;
 export const KIND_MEMBER_ADDED_NOTIFICATION = 44100;
 export const KIND_MEMBER_REMOVED_NOTIFICATION = 44101;
 export const KIND_TYPING_INDICATOR = 20002;
@@ -133,6 +135,9 @@ export const CHANNEL_TIMELINE_CONTENT_KINDS = [
   KIND_JOB_RESULT, // 43004
   KIND_JOB_CANCEL, // 43005
   KIND_JOB_ERROR, // 43006
+  KIND_APPROVAL_REQUEST, // 46010 — actionable workflow approval card
+  KIND_APPROVAL_GRANTED, // 46011 — approval outcome
+  KIND_APPROVAL_DENIED, // 46012 — denial outcome
   KIND_HUDDLE_STARTED, // 48100 — huddle session card
 ] as const;
 

@@ -413,7 +413,10 @@ async fn main() -> anyhow::Result<()> {
         "Search service ready (Postgres FTS)"
     );
 
-    let workflow_config = buzz_workflow::WorkflowConfig::default();
+    let workflow_config = buzz_workflow::WorkflowConfig {
+        approval_gates_enabled: config.workflow_approval_gates_enabled,
+        ..buzz_workflow::WorkflowConfig::default()
+    };
     let workflow_engine = Arc::new(WorkflowEngine::new(db.clone(), workflow_config));
 
     let relay_keypair = if let Some(hex) = &config.relay_private_key {

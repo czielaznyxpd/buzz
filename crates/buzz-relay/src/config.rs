@@ -218,6 +218,12 @@ pub struct Config {
     /// Set `BUZZ_AUDIT_ENABLED=false` for deployments that do not require it.
     pub audit_enabled: bool,
 
+    /// Enables durable, actionable workflow approval gates. Defaults to false.
+    pub workflow_approval_gates_enabled: bool,
+
+    /// Channel that receives append-only approval audit copies when gates are enabled.
+    pub workflow_approval_audit_channel_id: Option<uuid::Uuid>,
+
     /// Optional override for ephemeral channel TTL (in seconds).
     /// When set, any channel created with a TTL tag will use this value instead
     /// of the client-provided one. Useful for testing ephemeral expiry quickly.
@@ -851,6 +857,26 @@ impl Config {
         let privacy_markdown = read_policy_markdown("BUZZ_PRIVACY_POLICY_MARKDOWN")?;
         let age_attestation_required = parse_optional_bool("BUZZ_AGE_ATTESTATION_REQUIRED")?;
         let audit_enabled = parse_bool("BUZZ_AUDIT_ENABLED", true)?;
+        let workflow_approval_gates_enabled = parse_bool("BUZZ_WORKFLOW_APPROVAL_GATES", false)?;
+        let workflow_approval_audit_channel_id =
+            std::env::var("BUZZ_WORKFLOW_APPROVAL_AUDIT_CHANNEL_ID")
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .map(|value| {
+                    uuid::Uuid::parse_str(&value).map_err(|e| {
+                        ConfigError::InvalidValue(format!(
+                            "BUZZ_WORKFLOW_APPROVAL_AUDIT_CHANNEL_ID must be a UUID: {e}"
+                        ))
+                    })
+                })
+                .transpose()?;
+        if workflow_approval_gates_enabled && workflow_approval_audit_channel_id.is_none() {
+            return Err(ConfigError::InvalidValue(
+                "BUZZ_WORKFLOW_APPROVAL_AUDIT_CHANNEL_ID is required when BUZZ_WORKFLOW_APPROVAL_GATES=true"
+                    .to_string(),
+            ));
+        }
         let join_policy = if terms_markdown.is_none()
             && privacy_markdown.is_none()
             && !age_attestation_required
@@ -967,6 +993,8 @@ impl Config {
             media_uploads_per_minute,
             require_media_get_auth,
             audit_enabled,
+            workflow_approval_gates_enabled,
+            workflow_approval_audit_channel_id,
             ephemeral_ttl_override,
             git_repo_path,
             git_pack_cache_path,
@@ -1050,6 +1078,14 @@ mod tests {
         assert!(
             config.huddle_audio_available,
             "huddle_audio_available should default to true so single-pod (N=1) keeps today's huddle behavior"
+        );
+        assert!(
+            !config.workflow_approval_gates_enabled,
+            "workflow approval gates must default to disabled"
+        );
+        assert!(
+            config.workflow_approval_audit_channel_id.is_none(),
+            "workflow approval audit channel must default to unset"
         );
     }
 

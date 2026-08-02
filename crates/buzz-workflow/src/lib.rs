@@ -35,7 +35,7 @@ pub mod error;
 pub mod executor;
 pub mod schema;
 
-pub use action_sink::{ActionSink, ActionSinkError};
+pub use action_sink::{ActionSink, ActionSinkError, ApprovalRequestEvent};
 pub use error::{PartialProgress, WorkflowError};
 pub use executor::ExecutionResult;
 pub use schema::{ActionDef, Step, TriggerDef, WorkflowDef};
@@ -60,6 +60,8 @@ pub struct WorkflowConfig {
     pub max_concurrent: usize,
     /// Default per-step timeout in seconds. Default: 300 (5 minutes).
     pub default_timeout_secs: u64,
+    /// Whether approval gates may create actionable requests. Default: false.
+    pub approval_gates_enabled: bool,
 }
 
 impl Default for WorkflowConfig {
@@ -67,6 +69,7 @@ impl Default for WorkflowConfig {
         Self {
             max_concurrent: 100,
             default_timeout_secs: 300,
+            approval_gates_enabled: false,
         }
     }
 }
@@ -223,35 +226,182 @@ impl WorkflowEngine {
             Ok(result) => {
                 let mut full_trace = prefix;
                 full_trace.extend(result.trace);
-                let trace_json = serde_json::Value::Array(full_trace);
                 let step_count = result.step_index as i32;
 
-                if result.approval_token.is_some() {
-                    // Approval gates are not yet implemented (WF-08).
-                    // Fail explicitly rather than creating unreachable WaitingApproval rows.
-                    tracing::warn!(
-                        run_id = %run_id,
-                        step_index = result.step_index,
-                        "Workflow hit approval gate — not yet implemented, marking as failed"
-                    );
+                if let Some(token) = result.approval_token.as_deref() {
+                    if !self.config.approval_gates_enabled {
+                        let trace_json = serde_json::Value::Array(full_trace);
+                        tracing::warn!(run_id = %run_id, "Workflow approval gates are disabled");
+                        if let Err(e) = self
+                            .db
+                            .update_workflow_run(
+                                community_id,
+                                run_id,
+                                RunStatus::Failed,
+                                step_count,
+                                &trace_json,
+                                Some("approval gates are disabled"),
+                            )
+                            .await
+                        {
+                            tracing::error!(run_id = %run_id, "Failed to close disabled approval gate: {e}");
+                        }
+                        return;
+                    }
+
+                    let approval = match (
+                        result.approval_approver_spec.as_deref(),
+                        result.approval_message.as_deref(),
+                        result.approval_timeout_secs,
+                    ) {
+                        (Some(approver_spec), Some(message), Some(timeout_secs)) => {
+                            (approver_spec, message, timeout_secs)
+                        }
+                        _ => {
+                            tracing::error!(run_id = %run_id, "Approval gate metadata is incomplete");
+                            return;
+                        }
+                    };
+                    let (approver_spec, message, timeout_secs) = approval;
+                    if nostr::PublicKey::from_hex(approver_spec).is_err() {
+                        let trace_json = serde_json::Value::Array(full_trace);
+                        tracing::error!(run_id = %run_id, "Approval gate requires an exact approver pubkey");
+                        if let Err(e) = self
+                            .db
+                            .update_workflow_run(
+                                community_id,
+                                run_id,
+                                RunStatus::Failed,
+                                step_count,
+                                &trace_json,
+                                Some("approval gate requires an exact approver pubkey"),
+                            )
+                            .await
+                        {
+                            tracing::error!(run_id = %run_id, "Failed to close invalid approval gate: {e}");
+                        }
+                        return;
+                    }
+                    let timeout_secs = match i64::try_from(timeout_secs) {
+                        Ok(value) => value,
+                        Err(_) => {
+                            tracing::error!(run_id = %run_id, "Approval timeout is too large");
+                            return;
+                        }
+                    };
+                    let expires_at = Utc::now() + chrono::Duration::seconds(timeout_secs);
+
+                    let run = match self.db.get_workflow_run(community_id, run_id).await {
+                        Ok(run) => run,
+                        Err(e) => {
+                            tracing::error!(run_id = %run_id, "Failed to load approval run: {e}");
+                            return;
+                        }
+                    };
+                    let workflow = match self.db.get_workflow(community_id, run.workflow_id).await {
+                        Ok(workflow) => workflow,
+                        Err(e) => {
+                            tracing::error!(run_id = %run_id, "Failed to load approval workflow: {e}");
+                            return;
+                        }
+                    };
+                    if workflow.definition_hash != run.definition_hash {
+                        tracing::error!(run_id = %run_id, "Workflow changed while the run was executing; refusing to create an approval");
+                        let trace_json = serde_json::Value::Array(full_trace);
+                        if let Err(e) = self
+                            .db
+                            .update_workflow_run(
+                                community_id,
+                                run_id,
+                                RunStatus::Failed,
+                                step_count,
+                                &trace_json,
+                                Some("workflow definition changed during execution"),
+                            )
+                            .await
+                        {
+                            tracing::error!(run_id = %run_id, "Failed to close changed workflow run: {e}");
+                        }
+                        return;
+                    }
+                    let Some(channel_id) = workflow.channel_id else {
+                        tracing::error!(run_id = %run_id, "Approval workflow has no channel");
+                        return;
+                    };
+                    let Some(trigger_event_id) = run.trigger_event_id.as_deref() else {
+                        tracing::error!(run_id = %run_id, "Approval run has no originating event");
+                        return;
+                    };
+                    let step_id = workflow_step_id(&workflow.definition, result.step_index);
+
+                    if let Err(e) = self
+                        .db
+                        .create_approval(buzz_db::workflow::CreateApprovalParams {
+                            community_id,
+                            token,
+                            workflow_id: workflow.id,
+                            run_id,
+                            definition_hash: &run.definition_hash,
+                            step_id: &step_id,
+                            step_index: step_count,
+                            approver_spec,
+                            expires_at,
+                        })
+                        .await
+                    {
+                        tracing::error!(run_id = %run_id, "Failed to persist approval request: {e}");
+                        return;
+                    }
+
+                    full_trace.push(serde_json::json!({
+                        "step_id": step_id,
+                        "status": "waiting_approval",
+                        "output": { "message": message, "approver": approver_spec }
+                    }));
+                    let trace_json = serde_json::Value::Array(full_trace);
                     if let Err(e) = self
                         .db
                         .update_workflow_run(
                             community_id,
                             run_id,
-                            RunStatus::Failed,
+                            RunStatus::WaitingApproval,
                             step_count,
                             &trace_json,
-                            Some("approval gates not yet implemented — see WF-08"),
+                            None,
                         )
                         .await
                     {
-                        tracing::error!(
-                            run_id = %run_id,
-                            "Failed to update run to Failed (approval gate): {e}"
-                        );
+                        tracing::error!(run_id = %run_id, "Failed to suspend approval run: {e}");
+                        return;
+                    }
+
+                    let sink = match self.action_sink() {
+                        Ok(sink) => sink,
+                        Err(e) => {
+                            tracing::error!(run_id = %run_id, "Approval action sink unavailable: {e}");
+                            return;
+                        }
+                    };
+                    let request = ApprovalRequestEvent {
+                        channel_id: channel_id.to_string(),
+                        trigger_event_id: hex::encode(trigger_event_id),
+                        token_hash: hex::encode(buzz_db::workflow::hash_approval_token(token)),
+                        workflow_id: workflow.id.to_string(),
+                        run_id: run_id.to_string(),
+                        step_id,
+                        definition_hash: hex::encode(&run.definition_hash),
+                        workflow_owner_pubkey: hex::encode(&workflow.owner_pubkey),
+                        approver_pubkey: approver_spec.to_owned(),
+                        message: message.to_owned(),
+                        expires_at: expires_at.to_rfc3339(),
+                    };
+                    if let Err(e) = sink.publish_approval_request(community_id, request).await {
+                        tracing::error!(run_id = %run_id, "Failed to publish approval request: {e}");
+                    } else {
+                        tracing::info!(run_id = %run_id, "Workflow waiting for approval");
                     }
                 } else {
+                    let trace_json = serde_json::Value::Array(full_trace);
                     tracing::info!(run_id = %run_id, "Workflow run completed");
                     if let Err(e) = self
                         .db
@@ -1041,6 +1191,17 @@ fn owner_authority_allows(role: Option<&str>, needs_elevated: bool) -> bool {
     }
 }
 
+fn workflow_step_id(definition: &serde_json::Value, step_index: usize) -> String {
+    definition
+        .get("steps")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|steps| steps.get(step_index))
+        .and_then(|step| step.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("approval")
+        .to_owned()
+}
+
 /// Returns `true` if the trigger type matches the given event kind.
 fn trigger_matches_event(trigger: &TriggerDef, kind_u32: u32) -> bool {
     use buzz_core::kind::{KIND_REACTION, KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_DIFF};
@@ -1513,9 +1674,11 @@ steps:
         let cfg = WorkflowConfig {
             max_concurrent: 50,
             default_timeout_secs: 600,
+            approval_gates_enabled: true,
         };
         assert_eq!(cfg.max_concurrent, 50);
         assert_eq!(cfg.default_timeout_secs, 600);
+        assert!(cfg.approval_gates_enabled);
     }
 
     fn make_message_event() -> buzz_core::StoredEvent {

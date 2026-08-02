@@ -41,6 +41,17 @@ fn check_content(content: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn check_hash(value: &str, label: &str) -> Result<(), String> {
+    if value.len() != 64
+        || !value
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        return Err(format!("{label} must be a 64-character hex string"));
+    }
+    Ok(())
+}
+
 /// NIP-10 thread reference.
 pub struct ThreadRef {
     pub root_event_id: EventId,
@@ -832,15 +843,17 @@ pub fn build_workflow_trigger(workflow_id: &str) -> Result<EventBuilder, String>
     Ok(EventBuilder::new(Kind::Custom(46020), "").tags(tags))
 }
 
-/// Kind 46030 — grant an approval token (with optional note).
-pub fn build_approval_grant(token: &str, note: Option<&str>) -> Result<EventBuilder, String> {
-    let tags = vec![tag(vec!["t", token])?];
+/// Kind 46030 — grant an approval by its public SHA-256 token hash.
+pub fn build_approval_grant(token_hash: &str, note: Option<&str>) -> Result<EventBuilder, String> {
+    check_hash(token_hash, "approval token hash")?;
+    let tags = vec![tag(vec!["d", &token_hash.to_ascii_lowercase()])?];
     Ok(EventBuilder::new(Kind::Custom(46030), note.unwrap_or("")).tags(tags))
 }
 
-/// Kind 46031 — deny an approval token (with optional note).
-pub fn build_approval_deny(token: &str, note: Option<&str>) -> Result<EventBuilder, String> {
-    let tags = vec![tag(vec!["t", token])?];
+/// Kind 46031 — deny an approval by its public SHA-256 token hash.
+pub fn build_approval_deny(token_hash: &str, note: Option<&str>) -> Result<EventBuilder, String> {
+    check_hash(token_hash, "approval token hash")?;
+    let tags = vec![tag(vec!["d", &token_hash.to_ascii_lowercase()])?];
     Ok(EventBuilder::new(Kind::Custom(46031), note.unwrap_or("")).tags(tags))
 }
 
@@ -850,6 +863,33 @@ pub fn build_approval_deny(token: &str, note: Option<&str>) -> Result<EventBuild
 mod tests {
     use super::*;
     use nostr::Keys;
+
+    #[test]
+    fn approval_actions_are_bound_to_a_valid_token_hash() {
+        let token_hash = "AA".repeat(32);
+        let secret = nostr::SecretKey::from_hex(
+            "0000000000000000000000000000000000000000000000000000000000000004",
+        )
+        .unwrap();
+
+        for builder in [
+            build_approval_grant(&token_hash, Some("reviewed")).unwrap(),
+            build_approval_deny(&token_hash, None).unwrap(),
+        ] {
+            let event = builder
+                .sign_with_keys(&Keys::new(secret.clone()))
+                .unwrap();
+            let tags: Vec<Vec<String>> =
+                event.tags.iter().map(|tag| tag.as_slice().to_vec()).collect();
+            assert_eq!(
+                tags,
+                vec![vec!["d".to_string(), token_hash.to_lowercase()]]
+            );
+        }
+
+        assert!(build_approval_grant("not-a-hash", None).is_err());
+        assert!(build_approval_deny(&"0".repeat(63), None).is_err());
+    }
     #[test]
     fn channel_builders_reject_hash_only_names() {
         let channel_id = Uuid::new_v4();

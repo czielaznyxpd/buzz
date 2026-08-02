@@ -460,6 +460,12 @@ pub enum StepResult {
     Suspended {
         /// Token used to resume or reject this approval gate.
         approval_token: String,
+        /// Exact pubkey allowed to decide the request.
+        approver_spec: String,
+        /// Human-readable approval prompt.
+        message: String,
+        /// Approval lifetime in seconds.
+        timeout_secs: u64,
     },
     /// Step was skipped due to `if:` condition being false.
     Skipped,
@@ -659,12 +665,13 @@ pub async fn dispatch_action(
             );
 
             let token = generate_approval_token(run_id, step_id);
-
-            // TODO (WF-08): create approval record in DB, emit kind:46010.
-            // For now, return Suspended with the token so the caller can persist state.
+            let timeout_secs = parse_duration_secs(timeout_str)?;
 
             Ok(StepResult::Suspended {
                 approval_token: token,
+                approver_spec: from.clone(),
+                message: message.clone(),
+                timeout_secs,
             })
         }
 
@@ -943,6 +950,12 @@ pub struct ExecutionResult {
     /// Set when execution suspended at a `RequestApproval` step.
     /// `None` means the run completed normally.
     pub approval_token: Option<String>,
+    /// Exact approver constraint for a suspended approval gate.
+    pub approval_approver_spec: Option<String>,
+    /// Human-readable prompt for a suspended approval gate.
+    pub approval_message: Option<String>,
+    /// Lifetime of a suspended approval gate in seconds.
+    pub approval_timeout_secs: Option<u64>,
     /// Index of the step that suspended (or the total step count on completion).
     pub step_index: usize,
     /// Accumulated step outputs at the point of suspension or completion.
@@ -1183,7 +1196,12 @@ async fn execute_steps(
                 }));
                 step_outputs.insert(step.id.clone(), output);
             }
-            StepResult::Suspended { approval_token } => {
+            StepResult::Suspended {
+                approval_token,
+                approver_spec,
+                message,
+                timeout_secs,
+            } => {
                 info!(
                     run_id = %run_id, step = %step.id,
                     "Step suspended — awaiting approval (token: <redacted>)"
@@ -1192,6 +1210,9 @@ async fn execute_steps(
                 // approval record and update the run's execution trace.
                 return Ok(ExecutionResult {
                     approval_token: Some(approval_token),
+                    approval_approver_spec: Some(approver_spec),
+                    approval_message: Some(message),
+                    approval_timeout_secs: Some(timeout_secs),
                     step_index: i,
                     step_outputs,
                     trace,
@@ -1210,6 +1231,9 @@ async fn execute_steps(
     info!(run_id = %run_id, "Workflow run completed");
     Ok(ExecutionResult {
         approval_token: None,
+        approval_approver_spec: None,
+        approval_message: None,
+        approval_timeout_secs: None,
         step_index: def.steps.len(),
         step_outputs,
         trace,

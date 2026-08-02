@@ -8,9 +8,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
-use buzz_core::kind::KIND_STREAM_MESSAGE;
+use buzz_core::kind::{
+    KIND_STREAM_MESSAGE, KIND_WORKFLOW_APPROVAL_DENIED, KIND_WORKFLOW_APPROVAL_GRANTED,
+    KIND_WORKFLOW_APPROVAL_REQUESTED,
+};
 use buzz_core::tenant::CommunityId;
-use buzz_workflow::action_sink::{ActionSink, ActionSinkError};
+use buzz_workflow::action_sink::{ActionSink, ActionSinkError, ApprovalRequestEvent};
 use chrono::Utc;
 use nostr::{EventBuilder, Kind, Tag};
 use tracing::info;
@@ -166,6 +169,42 @@ impl RelayActionSink {
         Self {
             state: Arc::downgrade(state),
         }
+    }
+
+    async fn persist_approval_event(
+        state: &Arc<AppState>,
+        tenant: &buzz_core::tenant::TenantContext,
+        event: nostr::Event,
+        channel_id: Uuid,
+        thread_meta: Option<buzz_db::event::ThreadMetadataParams<'_>>,
+        kind: u32,
+        author_pubkey: &str,
+    ) -> Result<String, ActionSinkError> {
+        let event_id = event.id.to_hex();
+        let (stored_event, was_inserted) = state
+            .db
+            .insert_event_with_thread_metadata(
+                tenant.community(),
+                &event,
+                Some(channel_id),
+                thread_meta,
+            )
+            .await
+            .map_err(|e| ActionSinkError::Database(e.to_string()))?;
+
+        if was_inserted {
+            let _ = dispatch_persistent_event(
+                tenant,
+                state,
+                &stored_event,
+                kind,
+                author_pubkey,
+                None,
+            )
+            .await;
+        }
+
+        Ok(event_id)
     }
 }
 
@@ -362,6 +401,338 @@ impl ActionSink for RelayActionSink {
             Ok(event_id_hex)
         })
     }
+
+    fn publish_approval_request(
+        &self,
+        community_id: CommunityId,
+        request: ApprovalRequestEvent,
+    ) -> Pin<Box<dyn Future<Output = Result<String, ActionSinkError>> + Send + '_>> {
+        Box::pin(async move {
+            let state = self
+                .state
+                .upgrade()
+                .ok_or_else(|| ActionSinkError::Database("relay is shutting down".into()))?;
+            if !state.config.workflow_approval_gates_enabled {
+                return Err(ActionSinkError::InvalidInput(
+                    "workflow approval gates are disabled".into(),
+                ));
+            }
+            let audit_channel_id =
+                state
+                    .config
+                    .workflow_approval_audit_channel_id
+                    .ok_or_else(|| {
+                        ActionSinkError::InvalidInput(
+                            "workflow approval audit channel is not configured".into(),
+                        )
+                    })?;
+            let channel_id = Uuid::parse_str(&request.channel_id).map_err(|e| {
+                ActionSinkError::InvalidInput(format!("invalid approval channel UUID: {e}"))
+            })?;
+            let trigger_event_id = hex::decode(&request.trigger_event_id).map_err(|_| {
+                ActionSinkError::InvalidInput("invalid approval trigger event ID".into())
+            })?;
+            if trigger_event_id.len() != 32 {
+                return Err(ActionSinkError::InvalidInput(
+                    "approval trigger event ID must contain 32 bytes".into(),
+                ));
+            }
+            let approver = nostr::PublicKey::from_hex(&request.approver_pubkey).map_err(|e| {
+                ActionSinkError::InvalidInput(format!(
+                    "approval 'from' must be an exact pubkey: {e}"
+                ))
+            })?;
+            let workflow_owner = nostr::PublicKey::from_hex(&request.workflow_owner_pubkey)
+                .map_err(|e| {
+                    ActionSinkError::InvalidInput(format!("invalid workflow owner pubkey: {e}"))
+                })?;
+
+            let host = state
+                .db
+                .lookup_community_host(community_id)
+                .await
+                .map_err(|e| ActionSinkError::Database(e.to_string()))?
+                .ok_or_else(|| {
+                    ActionSinkError::Database(format!(
+                        "workflow run community {community_id} is not mapped to a host"
+                    ))
+                })?;
+            let tenant = buzz_core::tenant::TenantContext::resolved(community_id, host);
+
+            for target in [channel_id, audit_channel_id] {
+                state
+                    .db
+                    .get_channel(community_id, target)
+                    .await
+                    .map_err(|e| match &e {
+                        buzz_db::DbError::ChannelNotFound(_) | buzz_db::DbError::NotFound(_) => {
+                            ActionSinkError::ChannelNotFound(target.to_string())
+                        }
+                        _ => ActionSinkError::Database(e.to_string()),
+                    })?;
+            }
+
+            let parent_meta = state
+                .db
+                .get_thread_metadata_by_event(community_id, &trigger_event_id)
+                .await
+                .map_err(|e| ActionSinkError::Database(e.to_string()))?;
+            let root_event_id = parent_meta
+                .as_ref()
+                .and_then(|meta| meta.root_event_id.as_deref())
+                .unwrap_or(&trigger_event_id);
+
+            let base_tags = |target_channel: Uuid| -> Result<Vec<Tag>, ActionSinkError> {
+                let values = [
+                    ("h", target_channel.to_string()),
+                    ("p", approver.to_hex()),
+                    ("actor", workflow_owner.to_hex()),
+                    ("owner", workflow_owner.to_hex()),
+                    ("d", request.token_hash.clone()),
+                    ("workflow", request.workflow_id.clone()),
+                    ("run", request.run_id.clone()),
+                    ("step", request.step_id.clone()),
+                    ("definition", request.definition_hash.clone()),
+                    ("trigger", request.trigger_event_id.clone()),
+                    ("expires", request.expires_at.clone()),
+                    ("buzz:workflow", "true".to_string()),
+                ];
+                values
+                    .into_iter()
+                    .map(|(name, value)| {
+                        Tag::parse([name, value.as_str()])
+                            .map_err(|e| ActionSinkError::EventBuild(format!("{name} tag: {e}")))
+                    })
+                    .collect()
+            };
+
+            let mut origin_tags = base_tags(channel_id)?;
+            if root_event_id == trigger_event_id.as_slice() {
+                origin_tags.push(
+                    Tag::parse(["e", request.trigger_event_id.as_str(), "", "reply"])
+                        .map_err(|e| ActionSinkError::EventBuild(format!("reply tag: {e}")))?,
+                );
+            } else {
+                origin_tags.push(
+                    Tag::parse(["e", hex::encode(root_event_id).as_str(), "", "root"])
+                        .map_err(|e| ActionSinkError::EventBuild(format!("root tag: {e}")))?,
+                );
+                origin_tags.push(
+                    Tag::parse(["e", request.trigger_event_id.as_str(), "", "reply"])
+                        .map_err(|e| ActionSinkError::EventBuild(format!("reply tag: {e}")))?,
+                );
+            }
+
+            let kind = Kind::from(KIND_WORKFLOW_APPROVAL_REQUESTED as u16);
+            let origin_event = EventBuilder::new(kind, &request.message)
+                .tags(origin_tags)
+                .sign_with_keys(&state.relay_keypair)
+                .map_err(|e| ActionSinkError::EventBuild(format!("signing: {e}")))?;
+            let origin_thread_meta = crate::handlers::ingest::resolve_nip10_thread_meta(
+                community_id,
+                &origin_event,
+                channel_id,
+                &state,
+            )
+            .await
+            .map_err(ActionSinkError::InvalidInput)?;
+            let origin_id = Self::persist_approval_event(
+                &state,
+                &tenant,
+                origin_event,
+                channel_id,
+                origin_thread_meta.as_ref().map(|meta| meta.as_params()),
+                KIND_WORKFLOW_APPROVAL_REQUESTED,
+                &request.workflow_owner_pubkey,
+            )
+            .await?;
+
+            let mut audit_tags = base_tags(audit_channel_id)?;
+            audit_tags.push(
+                Tag::parse(["source_channel", request.channel_id.as_str()])
+                    .map_err(|e| ActionSinkError::EventBuild(format!("source_channel tag: {e}")))?,
+            );
+            audit_tags.push(
+                Tag::parse(["source_event", origin_id.as_str()])
+                    .map_err(|e| ActionSinkError::EventBuild(format!("source_event tag: {e}")))?,
+            );
+            let audit_event = EventBuilder::new(kind, &request.message)
+                .tags(audit_tags)
+                .sign_with_keys(&state.relay_keypair)
+                .map_err(|e| ActionSinkError::EventBuild(format!("audit signing: {e}")))?;
+            Self::persist_approval_event(
+                &state,
+                &tenant,
+                audit_event,
+                audit_channel_id,
+                None,
+                KIND_WORKFLOW_APPROVAL_REQUESTED,
+                &request.workflow_owner_pubkey,
+            )
+            .await?;
+
+            Ok(origin_id)
+        })
+    }
+}
+
+/// Publish the signed approval outcome into the originating thread and the
+/// configured audit channel. The durable approval row is the authority; these
+/// events are its user-visible, append-only projection.
+pub async fn publish_approval_decision(
+    state: &Arc<AppState>,
+    tenant: &buzz_core::tenant::TenantContext,
+    approval: &buzz_db::workflow::ApprovalRecord,
+    approved: bool,
+    approver_pubkey: &str,
+    note: Option<&str>,
+) -> Result<(), ActionSinkError> {
+    if !state.config.workflow_approval_gates_enabled {
+        return Err(ActionSinkError::InvalidInput(
+            "workflow approval gates are disabled".into(),
+        ));
+    }
+    let audit_channel_id = state
+        .config
+        .workflow_approval_audit_channel_id
+        .ok_or_else(|| {
+            ActionSinkError::InvalidInput(
+                "workflow approval audit channel is not configured".into(),
+            )
+        })?;
+    let workflow = state
+        .db
+        .get_workflow(tenant.community(), approval.workflow_id)
+        .await
+        .map_err(|e| ActionSinkError::Database(e.to_string()))?;
+    let channel_id = workflow.channel_id.ok_or_else(|| {
+        ActionSinkError::InvalidInput("approval workflow has no channel".into())
+    })?;
+    let run = state
+        .db
+        .get_workflow_run(tenant.community(), approval.run_id)
+        .await
+        .map_err(|e| ActionSinkError::Database(e.to_string()))?;
+    let trigger_event_id = run.trigger_event_id.ok_or_else(|| {
+        ActionSinkError::InvalidInput("approval run has no originating event".into())
+    })?;
+    let trigger_event_hex = hex::encode(&trigger_event_id);
+    let token_hash = hex::encode(&approval.token);
+    let definition_hash = hex::encode(&approval.definition_hash);
+    let workflow_owner = hex::encode(&workflow.owner_pubkey);
+    let status = if approved { "granted" } else { "denied" };
+    let kind = if approved {
+        KIND_WORKFLOW_APPROVAL_GRANTED
+    } else {
+        KIND_WORKFLOW_APPROVAL_DENIED
+    };
+    let content = note
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Approval {status}"));
+
+    let parent_meta = state
+        .db
+        .get_thread_metadata_by_event(tenant.community(), &trigger_event_id)
+        .await
+        .map_err(|e| ActionSinkError::Database(e.to_string()))?;
+    let root_event_id = parent_meta
+        .as_ref()
+        .and_then(|meta| meta.root_event_id.as_deref())
+        .unwrap_or(&trigger_event_id);
+
+    let base_tags = |target_channel: Uuid| -> Result<Vec<Tag>, ActionSinkError> {
+        let values = [
+            ("h", target_channel.to_string()),
+            ("p", approver_pubkey.to_owned()),
+            ("actor", approver_pubkey.to_owned()),
+            ("owner", workflow_owner.clone()),
+            ("d", token_hash.clone()),
+            ("workflow", approval.workflow_id.to_string()),
+            ("run", approval.run_id.to_string()),
+            ("step", approval.step_id.clone()),
+            ("definition", definition_hash.clone()),
+            ("trigger", trigger_event_hex.clone()),
+            ("expires", approval.expires_at.to_rfc3339()),
+            ("status", status.to_owned()),
+            ("buzz:workflow", "true".to_string()),
+        ];
+        values
+            .into_iter()
+            .map(|(name, value)| {
+                Tag::parse([name, value.as_str()])
+                    .map_err(|e| ActionSinkError::EventBuild(format!("{name} tag: {e}")))
+            })
+            .collect()
+    };
+
+    let mut origin_tags = base_tags(channel_id)?;
+    if root_event_id == trigger_event_id.as_slice() {
+        origin_tags.push(
+            Tag::parse(["e", trigger_event_hex.as_str(), "", "reply"])
+                .map_err(|e| ActionSinkError::EventBuild(format!("reply tag: {e}")))?,
+        );
+    } else {
+        let root_event_hex = hex::encode(root_event_id);
+        origin_tags.push(
+            Tag::parse(["e", root_event_hex.as_str(), "", "root"])
+                .map_err(|e| ActionSinkError::EventBuild(format!("root tag: {e}")))?,
+        );
+        origin_tags.push(
+            Tag::parse(["e", trigger_event_hex.as_str(), "", "reply"])
+                .map_err(|e| ActionSinkError::EventBuild(format!("reply tag: {e}")))?,
+        );
+    }
+
+    let event_kind = Kind::from(kind as u16);
+    let origin_event = EventBuilder::new(event_kind, &content)
+        .tags(origin_tags)
+        .sign_with_keys(&state.relay_keypair)
+        .map_err(|e| ActionSinkError::EventBuild(format!("decision signing: {e}")))?;
+    let thread_meta = crate::handlers::ingest::resolve_nip10_thread_meta(
+        tenant.community(),
+        &origin_event,
+        channel_id,
+        state,
+    )
+    .await
+    .map_err(ActionSinkError::InvalidInput)?;
+    let origin_id = RelayActionSink::persist_approval_event(
+        state,
+        tenant,
+        origin_event,
+        channel_id,
+        thread_meta.as_ref().map(|meta| meta.as_params()),
+        kind,
+        approver_pubkey,
+    )
+    .await?;
+
+    let mut audit_tags = base_tags(audit_channel_id)?;
+    audit_tags.push(
+        Tag::parse(["source_channel", channel_id.to_string().as_str()])
+            .map_err(|e| ActionSinkError::EventBuild(format!("source_channel tag: {e}")))?,
+    );
+    audit_tags.push(
+        Tag::parse(["source_event", origin_id.as_str()])
+            .map_err(|e| ActionSinkError::EventBuild(format!("source_event tag: {e}")))?,
+    );
+    let audit_event = EventBuilder::new(event_kind, &content)
+        .tags(audit_tags)
+        .sign_with_keys(&state.relay_keypair)
+        .map_err(|e| ActionSinkError::EventBuild(format!("audit signing: {e}")))?;
+    RelayActionSink::persist_approval_event(
+        state,
+        tenant,
+        audit_event,
+        audit_channel_id,
+        None,
+        kind,
+        approver_pubkey,
+    )
+    .await?;
+
+    Ok(())
 }
 
 #[cfg(test)]

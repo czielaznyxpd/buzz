@@ -26,6 +26,9 @@ import {
 } from "@/features/messages/lib/threadTreeLayout";
 import {
   KIND_HUDDLE_STARTED,
+  KIND_APPROVAL_DENIED,
+  KIND_APPROVAL_GRANTED,
+  KIND_APPROVAL_REQUEST,
   KIND_STREAM_MESSAGE_DIFF,
 } from "@/shared/constants/kinds";
 import { getConfigNudgeAuthorPubkey } from "@/features/messages/ui/configNudgeAuthPubkey";
@@ -46,6 +49,10 @@ import { MessageAuthorText, MessageHeaderRow } from "./MessageHeader";
 import { MessageTimestamp } from "./MessageTimestamp";
 import { WaveMessageAttachment } from "./WaveMessageAttachment";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/shared/ui/tooltip";
+import {
+  ThreadApprovalCard,
+  ThreadApprovalDecisionCard,
+} from "@/features/workflows/ui/ThreadApprovalCard";
 
 const DiffMessage = React.lazy(() => import("./DiffMessage"));
 const DiffMessageExpanded = React.lazy(() => import("./DiffMessageExpanded"));
@@ -338,6 +345,22 @@ export const MessageRow = React.memo(
               channelId={channelId}
               message={message}
               onOpenThread={onOpenThread}
+            />
+          );
+        case KIND_APPROVAL_REQUEST:
+          return (
+            <ThreadApprovalCard
+              content={message.body}
+              tags={message.tags ?? []}
+            />
+          );
+        case KIND_APPROVAL_GRANTED:
+        case KIND_APPROVAL_DENIED:
+          return (
+            <ThreadApprovalDecisionCard
+              approved={message.kind === KIND_APPROVAL_GRANTED}
+              content={message.body}
+              tags={message.tags ?? []}
             />
           );
         default:

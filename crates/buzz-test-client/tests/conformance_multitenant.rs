@@ -1858,16 +1858,12 @@ mod workflows {
     /// assertion goes RED. Restore the `community_id` argument → GREEN. This is
     /// the exact invariant commit `c81b89355` documents at that call site.
     ///
-    /// NOTE — approval-token isolation is a **separate, not-yet-wire-live**
-    /// obligation, deliberately left as a `pending_lane` below. The grant
-    /// handler (`get_approval_by_stored_hash(community, hash)`) is already
-    /// community-scoped, but nothing *mints* a pending approval over the wire:
-    /// the executor's approval gate is an explicit TODO
-    /// (`crates/buzz-workflow/src/lib.rs` — "approval gates not yet implemented,
-    /// see WF-08") and `create_approval` is only reached from unit tests. A
-    /// green end-to-end approval-isolation test therefore cannot be exercised
-    /// today; writing one would violate this file's contract (a green run can
-    /// never be faked by an empty/DB-only body). It lands with WF-08.
+    /// NOTE — approval-token isolation is a separate obligation, deliberately
+    /// left as a `pending_lane` below. The feature-gated executor now mints a
+    /// pending approval and the grant handler resolves its stored hash inside
+    /// the server-derived community. This file still needs a two-host fixture
+    /// that drives the full request/card/decision path; a green result must not
+    /// be faked with an empty or DB-only body.
     #[tokio::test]
     #[ignore]
     async fn workflow_trigger_is_community_confined() {
@@ -1927,23 +1923,19 @@ mod workflows {
 
     /// Obligation (approval-token half): an approval token (its stored hash)
     /// minted under community A cannot be satisfied by a grant on host B, and
-    /// vice versa. The grant resolution is already community-scoped
-    /// (`get_approval_by_stored_hash(community, hash)`), but this half is
-    /// **not wire-live**: nothing mints a pending approval over the wire yet —
-    /// the executor approval gate is an explicit TODO (WF-08), and
-    /// `create_approval` is reached only from unit tests. Left as a precise
-    /// `pending_lane` so the WF-08 owner fills in *their* row; a green run can
-    /// never be faked by a DB-only/empty body. Depends on WF-08 (approval
-    /// minting), **not** buzz-db — the scoping fence it will exercise is
-    /// already landed.
+    /// vice versa. Minting and grant resolution are now both feature-gated and
+    /// community-scoped. This remains a precise `pending_lane` until the
+    /// conformance harness can start two hosts, enable approval gates, observe
+    /// the kind-46010 request, and submit the kind-46030 decision. A green run
+    /// must never be faked by a DB-only or empty body.
     #[tokio::test]
     #[ignore]
     async fn approval_token_is_community_confined() {
         pending_lane(
-            "WF-08 (approval minting)",
+            "workflow approval multi-host E2E fixture",
             "an approval token minted under A cannot be satisfied by a grant on host B — \
-             blocked until the executor approval gate (WF-08) mints pending approvals over \
-             the wire; the get_approval_by_stored_hash(community, hash) fence is already landed",
+             blocked until the conformance harness can drive the feature-gated request and \
+             signed decision path across two hosts; the community-scoped hash fence is landed",
         );
     }
 }

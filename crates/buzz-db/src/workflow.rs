@@ -30,7 +30,7 @@ pub const LIST_MAX_LIMIT: i64 = 1000;
 ///
 /// Approval tokens are stored hashed so that a DB read does not expose
 /// the raw token (same pattern as API tokens in buzz-auth).
-fn hash_approval_token(token: &str) -> Vec<u8> {
+pub fn hash_approval_token(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
@@ -201,6 +201,8 @@ pub struct WorkflowRunRecord {
     pub community_id: CommunityId,
     /// The workflow definition that was executed.
     pub workflow_id: Uuid,
+    /// Hash of the workflow definition captured atomically when this run began.
+    pub definition_hash: Vec<u8>,
     /// Current execution status of this run.
     pub status: RunStatus,
     /// Raw event ID bytes that triggered this run, if any.
@@ -248,6 +250,8 @@ pub struct ApprovalRecord {
     pub workflow_id: Uuid,
     /// The run waiting on this approval.
     pub run_id: Uuid,
+    /// Hash of the exact workflow definition authorized by this approval.
+    pub definition_hash: Vec<u8>,
     /// The step ID that requested approval.
     pub step_id: String,
     /// Zero-based index of the step in the workflow.
@@ -803,11 +807,13 @@ pub async fn create_workflow_run(
 ) -> Result<Uuid> {
     let id = Uuid::new_v4();
 
-    sqlx::query(
+    let affected = sqlx::query(
         r#"
         INSERT INTO workflow_runs
-            (community_id, id, workflow_id, status, trigger_event_id, current_step, execution_trace, trigger_context)
-        VALUES ($1, $2, $3, 'pending', $4, 0, '[]', $5)
+            (community_id, id, workflow_id, definition_hash, status, trigger_event_id, current_step, execution_trace, trigger_context)
+        SELECT $1, $2, workflows.id, workflows.definition_hash, 'pending', $4, 0, '[]', $5
+        FROM workflows
+        WHERE workflows.community_id = $1 AND workflows.id = $3
         "#,
     )
     .bind(community_id.as_uuid())
@@ -816,7 +822,12 @@ pub async fn create_workflow_run(
     .bind(trigger_event_id)
     .bind(trigger_context)
     .execute(pool)
-    .await?;
+    .await?
+    .rows_affected();
+
+    if affected == 0 {
+        return Err(DbError::NotFound(format!("workflow {workflow_id}")));
+    }
 
     Ok(id)
 }
@@ -829,7 +840,7 @@ pub async fn get_workflow_run(
 ) -> Result<WorkflowRunRecord> {
     let row = sqlx::query(
         r#"
-        SELECT community_id, id, workflow_id, status::text AS status, trigger_event_id, current_step,
+        SELECT community_id, id, workflow_id, definition_hash, status::text AS status, trigger_event_id, current_step,
                execution_trace, trigger_context, started_at, completed_at, error_message, created_at
         FROM workflow_runs
         WHERE community_id = $1 AND id = $2
@@ -854,7 +865,7 @@ pub async fn list_workflow_runs(
     let limit = limit.min(1000);
     let rows = sqlx::query(
         r#"
-        SELECT community_id, id, workflow_id, status::text AS status, trigger_event_id, current_step,
+        SELECT community_id, id, workflow_id, definition_hash, status::text AS status, trigger_event_id, current_step,
                execution_trace, trigger_context, started_at, completed_at, error_message, created_at
         FROM workflow_runs
         WHERE community_id = $1 AND workflow_id = $2
@@ -931,6 +942,8 @@ pub struct CreateApprovalParams<'a> {
     pub workflow_id: Uuid,
     /// The run waiting on this approval.
     pub run_id: Uuid,
+    /// Hash of the exact workflow definition this approval may resume.
+    pub definition_hash: &'a [u8],
     /// The step ID that requested approval.
     pub step_id: &'a str,
     /// Zero-based index of the step in the workflow.
@@ -951,6 +964,7 @@ pub async fn create_approval(pool: &PgPool, params: CreateApprovalParams<'_>) ->
         token,
         workflow_id,
         run_id,
+        definition_hash,
         step_id,
         step_index,
         approver_spec,
@@ -961,14 +975,15 @@ pub async fn create_approval(pool: &PgPool, params: CreateApprovalParams<'_>) ->
     sqlx::query(
         r#"
         INSERT INTO workflow_approvals
-            (community_id, token, workflow_id, run_id, step_id, step_index, approver_spec, status, expires_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8)
+            (community_id, token, workflow_id, run_id, definition_hash, step_id, step_index, approver_spec, status, expires_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9)
         "#,
     )
     .bind(community_id.as_uuid())
     .bind(token_hash)
     .bind(workflow_id)
     .bind(run_id)
+    .bind(definition_hash)
     .bind(step_id)
     .bind(step_index)
     .bind(approver_spec)
@@ -1007,7 +1022,7 @@ pub async fn get_approval_by_stored_hash(
 ) -> Result<ApprovalRecord> {
     let row = sqlx::query(
         r#"
-        SELECT token, workflow_id, run_id, step_id, step_index, approver_spec,
+        SELECT token, workflow_id, run_id, definition_hash, step_id, step_index, approver_spec,
                status::text AS status, approver_pubkey, note, expires_at, created_at
         FROM workflow_approvals
         WHERE community_id = $1 AND token = $2
@@ -1031,7 +1046,7 @@ pub async fn get_run_approvals(
 ) -> Result<Vec<ApprovalRecord>> {
     let rows = sqlx::query(
         r#"
-        SELECT token, workflow_id, run_id, step_id, step_index, approver_spec,
+        SELECT token, workflow_id, run_id, definition_hash, step_id, step_index, approver_spec,
                status::text AS status, approver_pubkey, note, expires_at, created_at
         FROM workflow_approvals
         WHERE community_id = $1 AND run_id = $2 AND workflow_id = $3
@@ -1160,6 +1175,7 @@ fn row_to_run_record(row: sqlx::postgres::PgRow) -> Result<WorkflowRunRecord> {
         id,
         community_id: CommunityId::from_uuid(community_id),
         workflow_id,
+        definition_hash: row.try_get("definition_hash")?,
         status,
         trigger_event_id: row.try_get("trigger_event_id")?,
         current_step: row.try_get("current_step")?,
@@ -1183,6 +1199,7 @@ fn row_to_approval_record(row: sqlx::postgres::PgRow) -> Result<ApprovalRecord> 
         token: row.try_get("token")?,
         workflow_id,
         run_id,
+        definition_hash: row.try_get("definition_hash")?,
         step_id: row.try_get("step_id")?,
         step_index: row.try_get("step_index")?,
         approver_spec: row.try_get("approver_spec")?,
@@ -1462,6 +1479,7 @@ mod tests {
             id,
             community_id: CommunityId::from_uuid(Uuid::new_v4()),
             workflow_id,
+            definition_hash: vec![0x42; 32],
             status: RunStatus::Running,
             trigger_event_id: Some(trigger_event_id.clone()),
             current_step: 2,
@@ -1492,6 +1510,7 @@ mod tests {
             id: Uuid::new_v4(),
             community_id: CommunityId::from_uuid(Uuid::new_v4()),
             workflow_id: Uuid::new_v4(),
+            definition_hash: vec![0x42; 32],
             status: RunStatus::Pending,
             trigger_event_id: None,
             current_step: 0,
@@ -1515,6 +1534,7 @@ mod tests {
             id: Uuid::new_v4(),
             community_id: CommunityId::from_uuid(Uuid::new_v4()),
             workflow_id: Uuid::new_v4(),
+            definition_hash: vec![0x42; 32],
             status: RunStatus::Failed,
             trigger_event_id: None,
             current_step: 1,
@@ -1546,6 +1566,7 @@ mod tests {
             id: Uuid::new_v4(),
             community_id: CommunityId::from_uuid(Uuid::new_v4()),
             workflow_id: Uuid::new_v4(),
+            definition_hash: vec![0x42; 32],
             status: RunStatus::Completed,
             trigger_event_id: None,
             current_step: 2,
@@ -1568,6 +1589,7 @@ mod tests {
             id: Uuid::new_v4(),
             community_id: CommunityId::from_uuid(Uuid::new_v4()),
             workflow_id: Uuid::new_v4(),
+            definition_hash: vec![0x42; 32],
             status: RunStatus::Pending,
             trigger_event_id: None,
             current_step: 0,
@@ -1599,6 +1621,7 @@ mod tests {
             token: b"abc123def456abc123def456abc123de".to_vec(),
             workflow_id,
             run_id,
+            definition_hash: vec![0x42; 32],
             step_id: "request_approval".to_owned(),
             step_index: 1,
             approver_spec: "@engineering-lead".to_owned(),
@@ -1629,6 +1652,7 @@ mod tests {
             token: b"token-granted".to_vec(),
             workflow_id: Uuid::new_v4(),
             run_id: Uuid::new_v4(),
+            definition_hash: vec![0x42; 32],
             step_id: "gate".to_owned(),
             step_index: 0,
             approver_spec: "@manager".to_owned(),
@@ -1652,6 +1676,7 @@ mod tests {
             token: b"token-denied".to_vec(),
             workflow_id: Uuid::new_v4(),
             run_id: Uuid::new_v4(),
+            definition_hash: vec![0x42; 32],
             step_id: "gate".to_owned(),
             step_index: 0,
             approver_spec: "@manager".to_owned(),
@@ -1673,6 +1698,7 @@ mod tests {
             token: b"original-token".to_vec(),
             workflow_id: Uuid::new_v4(),
             run_id: Uuid::new_v4(),
+            definition_hash: vec![0x42; 32],
             step_id: "gate".to_owned(),
             step_index: 0,
             approver_spec: "@lead".to_owned(),
@@ -2241,6 +2267,7 @@ mod tests {
                 token,
                 workflow_id,
                 run_id: run_a,
+                definition_hash: b"definition-a",
                 step_id: "gate",
                 step_index: 0,
                 approver_spec: "@anyone",
@@ -2256,6 +2283,7 @@ mod tests {
                 token,
                 workflow_id,
                 run_id: run_b,
+                definition_hash: b"definition-b",
                 step_id: "gate",
                 step_index: 0,
                 approver_spec: "@anyone",
