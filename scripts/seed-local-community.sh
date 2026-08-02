@@ -24,7 +24,16 @@ export PGPASSWORD="${PGPASSWORD:-buzz_dev}"
 export PGDATABASE="${PGDATABASE:-buzz}"
 export RELAY_URL="${RELAY_URL:-ws://localhost:3000}"
 
-hosts_sql=$(python3 - <<'PY'
+if command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1; then
+  PYTHON_BIN="python3"
+elif command -v python >/dev/null 2>&1 && python -c "import sys" >/dev/null 2>&1; then
+  PYTHON_BIN="python"
+else
+  echo "error: Python is required to seed local community hosts" >&2
+  exit 1
+fi
+
+hosts_sql=$("${PYTHON_BIN}" - <<'PY'
 import os
 from urllib.parse import urlparse
 

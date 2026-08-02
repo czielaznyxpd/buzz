@@ -38,6 +38,27 @@ fi
 
 cd "${REPO_ROOT}"
 
+resolve_repo_tool() {
+  local tool="$1"
+  local repo_tool="${REPO_ROOT}/bin/${tool}"
+
+  if [[ -x "${repo_tool}" ]]; then
+    printf '%s\n' "${repo_tool}"
+    return
+  fi
+
+  if command -v "${tool}" >/dev/null 2>&1; then
+    command -v "${tool}"
+    return
+  fi
+
+  error "${tool} is unavailable: activate Hermit or install it on PATH"
+  exit 1
+}
+
+JUST_BIN="$(resolve_repo_tool just)"
+CARGO_BIN="$(resolve_repo_tool cargo)"
+
 # ---- Load environment -------------------------------------------------------
 
 load_env() {
@@ -111,7 +132,7 @@ fail_if_local_redis_blocks_compose
 # ---- Start services ---------------------------------------------------------
 
 log "Starting services and waiting for health..."
-"${REPO_ROOT}/bin/just" _ensure-services
+"${JUST_BIN}" _ensure-services
 
 # ---- Run migrations ---------------------------------------------------------
 
@@ -128,7 +149,7 @@ until postgres_accepting_connections; do
   sleep 2
 done
 
-"${REPO_ROOT}/bin/cargo" run -p buzz-admin -- migrate
+"${CARGO_BIN}" run -p buzz-admin -- migrate
 "${REPO_ROOT}/scripts/seed-local-community.sh"
 success "Database migrations complete"
 
