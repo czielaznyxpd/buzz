@@ -31,8 +31,9 @@ function BackendSupportHint({ action }: { action: StepFormState["action"] }) {
     case "request_approval":
       return (
         <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-xs text-amber-700">
-          Backend note: approval gates still stop runs with WF-08; approval
-          records are not persisted yet.
+          The relay must have workflow approval gates enabled and an audit
+          channel configured. Use an exact pubkey or {"{{trigger.author}}"} as
+          the approver.
         </p>
       );
     default:
@@ -220,7 +221,7 @@ function StepConfigFields({
               onChange={(event) =>
                 onUpdate({ ...step, from: event.target.value })
               }
-              placeholder="Pubkey or role"
+              placeholder="{{trigger.author}} or 64-character hex pubkey"
               value={step.from ?? ""}
             />
           </div>

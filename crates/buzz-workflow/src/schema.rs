@@ -131,7 +131,7 @@ pub enum ActionDef {
     },
     /// Suspend execution and request approval.
     RequestApproval {
-        /// User mention or role (e.g. `"@release-manager"`).
+        /// Exact pubkey or a template that resolves to one (e.g. `"{{trigger.author}}"`).
         from: String,
         /// Message shown to the approver.
         message: String,
