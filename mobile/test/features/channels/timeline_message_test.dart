@@ -679,6 +679,40 @@ void main() {
       expect(result, hasLength(1));
       expect(result[0].content, contains('diff'));
     });
+
+    test('workflow approval lifecycle events are included with their kind', () {
+      final events = [
+        NostrEvent(
+          id: 'approval-request',
+          pubkey: 'relay',
+          createdAt: 1000,
+          kind: EventKind.workflowApprovalRequested,
+          tags: const [
+            ['h', '11111111-1111-4111-8111-111111111111'],
+          ],
+          content: 'Approve the harmless canary action?',
+          sig: '',
+        ),
+        NostrEvent(
+          id: 'approval-outcome',
+          pubkey: 'relay',
+          createdAt: 1001,
+          kind: EventKind.workflowApprovalGranted,
+          tags: const [
+            ['h', '11111111-1111-4111-8111-111111111111'],
+          ],
+          content: 'Approved',
+          sig: '',
+        ),
+      ];
+
+      final result = formatTimeline(events);
+
+      expect(result.map((message) => message.kind), [
+        EventKind.workflowApprovalRequested,
+        EventKind.workflowApprovalGranted,
+      ]);
+    });
   });
 
   group('NostrEvent.threadReference', () {

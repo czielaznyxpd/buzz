@@ -31,6 +31,7 @@ import 'read_state/read_state_provider.dart';
 import 'send_message_provider.dart';
 import 'small_avatar.dart';
 import 'timeline_message.dart';
+import 'workflow_approval_card.dart';
 
 /// Full-screen thread detail page.
 ///
@@ -788,6 +789,11 @@ class _ThreadMessage extends ConsumerWidget {
                             onMentionTap: (pubkey) =>
                                 showUserProfileSheet(context, pubkey),
                           ),
+                          if (isWorkflowApprovalLifecycle(message.kind))
+                            WorkflowApprovalCard(
+                              message: message,
+                              currentPubkey: currentPubkey,
+                            ),
                           ReactionRow(
                             messageId: message.id,
                             reactions: message.reactions,

@@ -49,6 +49,7 @@ import '../profile/user_profile_sheet.dart';
 import 'small_avatar.dart';
 import 'thread_detail_page.dart';
 import 'timeline_message.dart';
+import 'workflow_approval_card.dart';
 
 part 'channel_detail_page/message_list.dart';
 part 'channel_detail_page/system_rows.dart';

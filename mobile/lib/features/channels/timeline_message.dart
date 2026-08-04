@@ -159,6 +159,7 @@ class TimelineMessage {
   final String id;
   final String pubkey;
   final int createdAt;
+  final int kind;
   final String content;
   final List<List<String>> tags;
   final bool isSystem;
@@ -182,6 +183,7 @@ class TimelineMessage {
     required this.pubkey,
     required this.createdAt,
     required this.content,
+    this.kind = EventKind.streamMessage,
     this.tags = const [],
     this.isSystem = false,
     this.edited = false,
@@ -468,7 +470,10 @@ List<TimelineMessage> formatTimeline(
 
     if (event.kind == EventKind.streamMessage ||
         event.kind == EventKind.streamMessageV2 ||
-        event.kind == EventKind.streamMessageDiff) {
+        event.kind == EventKind.streamMessageDiff ||
+        event.kind == EventKind.workflowApprovalRequested ||
+        event.kind == EventKind.workflowApprovalGranted ||
+        event.kind == EventKind.workflowApprovalDenied) {
       final edit = edits[event.id];
       final effectiveTags = edit?.tags ?? event.tags;
       // Include both notify (`p`) and reference-only (`mention`) tags —
@@ -486,6 +491,7 @@ List<TimelineMessage> formatTimeline(
           id: event.id,
           pubkey: event.pubkey,
           createdAt: event.createdAt,
+          kind: event.kind,
           content: edit?.content ?? event.content,
           tags: effectiveTags,
           edited: edit != null,

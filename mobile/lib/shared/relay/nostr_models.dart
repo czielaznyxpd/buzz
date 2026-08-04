@@ -35,6 +35,11 @@ abstract final class EventKind {
   static const jobError = 43006;
   static const forumPost = 45001;
   static const forumComment = 45003;
+  static const workflowApprovalRequested = 46010;
+  static const workflowApprovalGranted = 46011;
+  static const workflowApprovalDenied = 46012;
+  static const approvalGrant = 46030;
+  static const approvalDeny = 46031;
   static const huddleStarted = 48100;
   static const huddleParticipantJoined = 48101;
   static const huddleParticipantLeft = 48102;
@@ -46,6 +51,9 @@ abstract final class EventKind {
     streamMessageV2, // 40002
     forumPost, // 45001
     forumComment, // 45003
+    workflowApprovalRequested, // 46010 — actionable approval card
+    workflowApprovalGranted, // 46011 — relay-signed approval outcome
+    workflowApprovalDenied, // 46012 — relay-signed denial outcome
   ];
 
   /// Event kinds that represent channel activity (messages, edits, reactions,
@@ -85,6 +93,9 @@ abstract final class EventKind {
     jobResult,
     jobCancel,
     jobError,
+    workflowApprovalRequested,
+    workflowApprovalGranted,
+    workflowApprovalDenied,
     huddleStarted,
   ];
 }

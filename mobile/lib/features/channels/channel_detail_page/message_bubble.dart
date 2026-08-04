@@ -229,6 +229,11 @@ class _MessageBubble extends ConsumerWidget {
                           onMentionTap: (pubkey) =>
                               showUserProfileSheet(context, pubkey),
                         ),
+                        if (isWorkflowApprovalLifecycle(message.kind))
+                          WorkflowApprovalCard(
+                            message: message,
+                            currentPubkey: currentPubkey,
+                          ),
                         if (message.reactions.isNotEmpty)
                           ReactionRow(
                             messageId: message.id,

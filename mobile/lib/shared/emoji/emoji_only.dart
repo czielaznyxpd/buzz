@@ -21,12 +21,24 @@ const double kEmojiOnlyHeight = 1.25;
 /// at `1.45em` of the surrounding text.
 const double kEmojiOnlyCustomEmojiSize = kEmojiOnlyFontSize * 1.45;
 
-/// Anything with `Extended_Pictographic` in it is emoji enough. Keycaps and
-/// digit-based sequences don't match — those are covered by the dataset's own
-/// native set instead, exactly as desktop does it.
-final RegExp _pictographic = RegExp(
-  r'\p{Extended_Pictographic}',
-  unicode: true,
+/// Whether a grapheme contains an emoji pictograph. Keycaps and digit-based
+/// sequences intentionally do not match; those are covered by the dataset's
+/// native set instead, exactly as desktop does it. Dart RegExp does not
+/// support Unicode property escapes such as `Extended_Pictographic`.
+bool _hasPictographic(String cluster) => cluster.runes.any(
+  (rune) =>
+      (rune >= 0x1F000 && rune <= 0x1FAFF) ||
+      (rune >= 0x2600 && rune <= 0x27BF) ||
+      rune == 0x00A9 ||
+      rune == 0x00AE ||
+      rune == 0x203C ||
+      rune == 0x2049 ||
+      rune == 0x2122 ||
+      rune == 0x2139 ||
+      rune == 0x3030 ||
+      rune == 0x303D ||
+      rune == 0x3297 ||
+      rune == 0x3299,
 );
 
 /// Whether [content] is nothing but emoji — native glyphs, known custom
@@ -76,7 +88,7 @@ bool isEmojiOnlyMessage(
       continue;
     }
 
-    if (!nativeEmoji.contains(cluster) && !_pictographic.hasMatch(cluster)) {
+    if (!nativeEmoji.contains(cluster) && !_hasPictographic(cluster)) {
       return false;
     }
     sawEmoji = true;
