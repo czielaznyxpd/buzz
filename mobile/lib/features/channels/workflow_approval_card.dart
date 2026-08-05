@@ -96,6 +96,11 @@ WorkflowApprovalRequest? parseWorkflowApprovalRequest(List<List<String>> tags) {
   );
 }
 
+/// Relay-generated copies in the approval audit channel identify their source.
+/// They remain visible as evidence but must never offer an alternate decision.
+bool isWorkflowApprovalAuditCopy(List<List<String>> tags) =>
+    tags.any((tag) => tag.length >= 2 && tag.first == 'source_channel');
+
 bool isWorkflowApprovalLifecycle(int kind) =>
     kind == EventKind.workflowApprovalRequested ||
     kind == EventKind.workflowApprovalGranted ||
@@ -116,6 +121,7 @@ class WorkflowApprovalCard extends HookConsumerWidget {
     final isRequest = message.kind == EventKind.workflowApprovalRequested;
     final isGranted = message.kind == EventKind.workflowApprovalGranted;
     final request = parseWorkflowApprovalRequest(message.tags);
+    final isAuditCopy = isWorkflowApprovalAuditCopy(message.tags);
     final pending = useState(false);
     final decided = useState(false);
     final error = useState<String?>(null);
@@ -234,7 +240,14 @@ class WorkflowApprovalCard extends HookConsumerWidget {
           ),
           if (isRequest && !decisionRecorded) ...[
             const SizedBox(height: Grid.md),
-            if (expired)
+            if (isAuditCopy)
+              Text(
+                'Audit copy — decisions can only be made in the originating thread.',
+                style: context.textTheme.bodySmall?.copyWith(
+                  color: context.colors.onSurfaceVariant,
+                ),
+              )
+            else if (expired)
               Text(
                 'This approval has expired.',
                 style: context.textTheme.bodySmall?.copyWith(

@@ -61,5 +61,16 @@ void main() {
         isNull,
       );
     });
+
+    test('identifies relay-generated audit copies', () {
+      expect(isWorkflowApprovalAuditCopy(validTags()), isFalse);
+      expect(
+        isWorkflowApprovalAuditCopy([
+          ...validTags(),
+          ['source_channel', '11111111-1111-4111-8111-111111111111'],
+        ]),
+        isTrue,
+      );
+    });
   });
 }

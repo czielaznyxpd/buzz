@@ -18,6 +18,15 @@ function tagValue(tags: readonly string[][], name: string) {
   return tags.find((tag) => tag[0] === name)?.[1] ?? null;
 }
 
+/**
+ * Relay-generated copies in the configured approval audit channel carry the
+ * source channel explicitly. They are evidence, not an alternate place to
+ * make the decision.
+ */
+export function isApprovalAuditCopy(tags: readonly string[][]) {
+  return tagValue(tags, "source_channel") !== null;
+}
+
 export function parseThreadApprovalRequest(
   tags: readonly string[][],
 ): ThreadApprovalRequest | null {

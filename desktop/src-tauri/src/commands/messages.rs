@@ -20,14 +20,10 @@ use crate::{
 
 // ── Reads (pure-nostr) ──────────────────────────────────────────────────────
 
-/// Timeline content kinds — the message/channel-event kinds that make up a
-/// channel timeline and a thread's replies. Used to build relay `/query`
-/// filters for the keyset readers below. None of these are in
-/// `P_GATED_KINDS`, so a filter carrying them clears the bridge p-gate
-/// (`p_gated_filters_authorized`) without a `#p` tag — load-bearing for the
-/// thread-subtree read, whose relay routing keys off `#e`+`depth_limit` (not
-/// kind) but still passes through the p-gate before it runs.
-const TIMELINE_KINDS: [u32; 11] = [
+/// Timeline content kinds used to build keyset relay query filters.
+/// None are p-gated, so these filters clear the bridge p-gate without `#p`,
+/// which is required for thread-subtree reads keyed by `#e` and depth limit.
+const TIMELINE_KINDS: [u32; 14] = [
     9,
     40002,
     40008,
@@ -38,6 +34,9 @@ const TIMELINE_KINDS: [u32; 11] = [
     43004,
     43005,
     43006,
+    46010,
+    46011,
+    46012,
     buzz_core_pkg::kind::KIND_HUDDLE_STARTED,
 ];
 

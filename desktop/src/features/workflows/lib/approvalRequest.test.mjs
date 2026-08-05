@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { parseThreadApprovalRequest } from "./approvalRequest.ts";
+import {
+  isApprovalAuditCopy,
+  parseThreadApprovalRequest,
+} from "./approvalRequest.ts";
 
 const token = "a".repeat(64);
 const definition = "b".repeat(64);
@@ -72,5 +75,16 @@ test("fails closed for an unbound token or definition", () => {
       ),
     ),
     null,
+  );
+});
+
+test("identifies relay-generated audit copies", () => {
+  assert.equal(isApprovalAuditCopy(validTags()), false);
+  assert.equal(
+    isApprovalAuditCopy([
+      ...validTags(),
+      ["source_channel", "51dac2e2-f616-457c-b9c8-bbfad50240e5"],
+    ]),
+    true,
   );
 });

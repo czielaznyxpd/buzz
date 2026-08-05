@@ -2,7 +2,10 @@ import { Check, Clock, ShieldCheck, X } from "lucide-react";
 import * as React from "react";
 
 import { useApprovalMutation } from "@/features/workflows/hooks";
-import { parseThreadApprovalRequest } from "@/features/workflows/lib/approvalRequest";
+import {
+  isApprovalAuditCopy,
+  parseThreadApprovalRequest,
+} from "@/features/workflows/lib/approvalRequest";
 import { useIdentityQuery } from "@/shared/api/hooks";
 import { Button } from "@/shared/ui/button";
 import { Textarea } from "@/shared/ui/textarea";
@@ -19,6 +22,7 @@ export function ThreadApprovalCard({
   tags: string[][];
 }) {
   const request = React.useMemo(() => parseThreadApprovalRequest(tags), [tags]);
+  const isAuditCopy = React.useMemo(() => isApprovalAuditCopy(tags), [tags]);
   const identity = useIdentityQuery();
   const approval = useApprovalMutation();
   const [note, setNote] = React.useState("");
@@ -64,6 +68,10 @@ export function ThreadApprovalCard({
       {decided ? (
         <p className="flex items-center gap-2 text-sm text-green-700">
           <Check className="h-4 w-4" /> Decision recorded.
+        </p>
+      ) : isAuditCopy ? (
+        <p className="text-xs text-muted-foreground">
+          Audit copy — decisions can only be made in the originating thread.
         </p>
       ) : expired ? (
         <p className="flex items-center gap-2 text-sm text-muted-foreground">
